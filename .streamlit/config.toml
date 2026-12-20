@@ -1,71 +1,34 @@
 [theme]
-base = "dark"
-primaryColor = "#F48067"
-backgroundColor = "#121415"
-secondaryBackgroundColor = "#1E2021"
-textColor = "#E2E2E3"
-linkColor = "#A4C9FF"
-borderColor = "#454748"
-codeBackgroundColor = "#1A1C1D"
-codeTextColor = "#A4C9FF"
+# Light ERP look (Accurate-like): white work area, blue actions, navy menu.
+base = "light"
+primaryColor = "#1565C0"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F2F5F9"
+textColor = "#1F2933"
+linkColor = "#1565C0"
+borderColor = "#D5DCE4"
 
-# Semantic status & banner palette (Fortunesong DW Stitch)
-blueColor = "#6EAEFF"
-blueBackgroundColor = "#162A45"
-blueTextColor = "#A4C9FF"
+chartCategoricalColors = ["#1565C0", "#F28C28", "#2E9E5B", "#C62828", "#7B8794", "#5E35B1"]
+dataframeHeaderBackgroundColor = "#E3EBF5"
+dataframeHeaderTextColor = "#1F2933"
 
-yellowColor = "#F7D070"
-yellowBackgroundColor = "#3A2E12"
-yellowTextColor = "#F7D070"
-
-orangeColor = "#F7D070"
-orangeBackgroundColor = "#3A2E12"
-orangeTextColor = "#F7D070"
-
-greenColor = "#4ADE80"
-greenBackgroundColor = "#052E16"
-greenTextColor = "#4ADE80"
-
-redColor = "#FFB4AB"
-redBackgroundColor = "#93000A"
-redTextColor = "#FFDAD6"
-
-grayColor = "#C6C6C7"
-
-# Charts & dataframes
-chartCategoricalColors = ["#6EAEFF", "#F48067", "#4ADE80", "#F7D070", "#A4C9FF", "#FFB4A4", "#C6C6C7"]
-dataframeBorderColor = "#454748"
-dataframeHeaderBackgroundColor = "#282A2B"
-dataframeHeaderTextColor = "#C6C6C7"
-
-# Typography (Sora + Encode Sans + Source Code Pro)
 font = "'Encode Sans':https://fonts.googleapis.com/css2?family=Encode+Sans:wght@400;500;600&display=swap"
-headingFont = "Sora:https://fonts.googleapis.com/css2?family=Sora:wght@600;700&display=swap"
-codeFont = "'Source Code Pro':https://fonts.googleapis.com/css2?family=Source+Code+Pro:wght@400;500&display=swap"
-baseFontSize = 14
-baseFontWeight = 400
-codeFontSize = "0.85rem"
-codeFontWeight = 400
-headingFontSizes = ["28px", "22px", "18px", "15px", "14px", "12px"]
-headingFontWeights = [700, 600, 600, 600, 600, 500]
+headingFont = "'Encode Sans':https://fonts.googleapis.com/css2?family=Encode+Sans:wght@600;700&display=swap"
+baseFontSize = 15
+headingFontSizes = ["26px", "20px", "17px", "15px", "14px", "12px"]
 metricValueFontSize = "1.75rem"
 metricValueFontWeight = 700
 linkUnderline = false
 
-# Shapes & spacing
-baseRadius = "8px"
-buttonRadius = "8px"
+baseRadius = "4px"
+buttonRadius = "4px"
 paddingTop = "1.5rem"
 paddingBottom = "2rem"
 
 [theme.sidebar]
-backgroundColor = "#1A1C1D"
-secondaryBackgroundColor = "#282A2B"
-textColor = "#E2E2E3"
-borderColor = "#454748"
-primaryColor = "#F48067"
-linkColor = "#A4C9FF"
-codeBackgroundColor = "#282A2B"
-codeTextColor = "#A4C9FF"
-paddingTop = "1rem"
-paddingBottom = "1.5rem"
+backgroundColor = "#0F3A6B"
+secondaryBackgroundColor = "#174A85"
+textColor = "#FFFFFF"
+borderColor = "#174A85"
+primaryColor = "#FFFFFF"
+linkColor = "#FFFFFF"

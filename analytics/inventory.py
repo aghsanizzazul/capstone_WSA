@@ -1,305 +1,137 @@
-"""Dynamic inventory analytics: daily SKU demand, Safety Stock, ROP, and stock status."""
+"""Safety stock, reorder point and stock status per SKU (pure functions, no I/O).
+
+    SS  = z · σd · √L
+    ROP = d̄ · L + SS                      (Silver, Pyke & Thomas; Chopra & Meindl)
+
+d̄ and σd are the mean and sample standard deviation of daily demand over the
+last 90 days (days without sales = 0). L = lead time in days.
+
+Status (colour = restock signal)
+    MERAH    stok <= SS          -> restock segera
+    KUNING   SS < stok <= ROP    -> siapkan restock
+    HIJAU    stok > ROP          -> aman
+    ABU-ABU  no sales at all in the 90-day window (no demand basis)
+Intermittent SKUs (fewer than 10 selling days in 90, or ADI > 1.32) still get
+SS/ROP and a colour, flagged "pantau manual (intermiten)" because normal-based
+SS is less reliable for them. ADI = window days / selling days
+(Syntetos, Boylan & Croston 2005 cut-off 1.32).
+"""
 
 from __future__ import annotations
 
-import math
-from pathlib import Path
-from typing import Any
+from datetime import date
 
 import numpy as np
 import pandas as pd
 
-from etl.db import DEFAULT_DB_PATH, get_connection, get_settings, init_db
+WINDOW_DAYS = 90
+MIN_SELLING_DAYS = 10
+ADI_CUTOFF = 1.32
 
-STATUS_ORDER = [
-    "Stok negatif",
-    "Habis",
-    "Di bawah ROP",
-    "Mendekati ROP",
-    "Aman",
-    "Data kurang",
-]
-
-MIN_DAYS_WITH_SALES_FOR_ROP = 7
+MERAH, KUNING, HIJAU, ABU = "MERAH", "KUNING", "HIJAU", "ABU-ABU"
+STATUS_ORDER = [MERAH, KUNING, ABU, HIJAU]
 
 
-def load_base_tables(db_path: Path | None = None) -> dict[str, Any]:
-    """Load core tables from local SQLite for dynamic analytics."""
-    target_db = init_db(db_path or DEFAULT_DB_PATH)
-    with get_connection(target_db) as conn:
-        products_df = pd.read_sql_query(
-            "SELECT product_id, sku, nama, kategori, harga_jual, hpp FROM products ORDER BY sku",
-            conn,
-        )
-        latest_stock_df = pd.read_sql_query(
-            """
-            SELECT s.snapshot_ts, s.product_id, s.qty_fisik, s.qty_dipesan,
-                   s.qty_tersedia, s.qty_incoming
-            FROM stock_snapshot s
-            INNER JOIN (
-                SELECT product_id, MAX(snapshot_ts) AS max_ts
-                FROM stock_snapshot
-                GROUP BY product_id
-            ) latest
-                ON s.product_id = latest.product_id
-               AND s.snapshot_ts = latest.max_ts
-            """,
-            conn,
-        )
-        sales_lines_df = pd.read_sql_query(
-            """
-            SELECT line_id, order_id, tanggal, product_id, qty, revenue, kanal, pesanan_count
-            FROM sales_lines
-            ORDER BY tanggal ASC, line_id ASC
-            """,
-            conn,
-        )
-        sales_daily_csv_df = pd.read_sql_query(
-            """
-            SELECT tanggal, pesanan, pesanan_dibatalkan, produk_terjual,
-                   pengembalian, omzet, rata_rata_nilai_pesanan
-            FROM sales_daily_csv
-            ORDER BY tanggal ASC
-            """,
-            conn,
-        )
-        overrides_df = pd.read_sql_query(
-            """
-            SELECT product_id, lead_time_days, z_value, min_stock_manual,
-                   catatan, updated_at, updated_by
-            FROM param_override
-            """,
-            conn,
-        )
-        settings_dict = get_settings(conn)
-
-    return {
-        "products": products_df,
-        "latest_stock": latest_stock_df,
-        "sales_lines": sales_lines_df,
-        "sales_daily_csv": sales_daily_csv_df,
-        "overrides": overrides_df,
-        "settings": settings_dict,
-    }
+def safety_stock(z, sigma_d, lead_time):
+    return z * sigma_d * np.sqrt(np.maximum(lead_time, 0.0))
 
 
-def compute_daily_sku_demand(
-    sales_lines_df: pd.DataFrame,
-    history_days: int = 30,
-    end_date: pd.Timestamp | None = None,
-) -> pd.DataFrame:
-    """Compute per-SKU daily demand stats over [end_date - history_days + 1, end_date].
+def reorder_point(d_bar, lead_time, ss):
+    return d_bar * lead_time + ss
 
-    Days without sales within the window are treated as 0 demand.
-    """
-    cols = [
-        "product_id",
-        "days_with_sales",
-        "total_qty_window",
-        "total_rev_window",
-        "avg_daily_demand",
-        "std_daily_demand",
-    ]
-    if sales_lines_df.empty or history_days <= 0:
-        return pd.DataFrame(columns=cols)
 
-    df = sales_lines_df.copy()
-    df["tanggal_dt"] = pd.to_datetime(df["tanggal"], errors="coerce")
-    df = df.dropna(subset=["tanggal_dt", "product_id"])
-    if df.empty:
-        return pd.DataFrame(columns=cols)
+def is_intermittent(days_with_sales, adi):
+    return (np.asarray(days_with_sales) < MIN_SELLING_DAYS) | (np.asarray(adi, dtype=float) > ADI_CUTOFF)
 
-    ref_end = pd.Timestamp(end_date).normalize() if end_date is not None else df["tanggal_dt"].max().normalize()
-    ref_start = ref_end - pd.Timedelta(days=int(history_days) - 1)
 
-    window_df = df[(df["tanggal_dt"] >= ref_start) & (df["tanggal_dt"] <= ref_end)]
-    if window_df.empty:
-        return pd.DataFrame(columns=cols)
-
-    daily = (
-        window_df.groupby(["product_id", "tanggal_dt"], as_index=False)
-        .agg(qty=("qty", "sum"), revenue=("revenue", "sum"))
+def stock_status(stok, ss, rop, grey):
+    """Vectorised status label; grey wins over the stock comparison."""
+    stok = np.asarray(stok, dtype=float)
+    ss = np.asarray(ss, dtype=float)
+    rop = np.asarray(rop, dtype=float)
+    return np.select(
+        [np.asarray(grey, dtype=bool), stok <= ss, stok <= rop],
+        [ABU, MERAH, KUNING],
+        default=HIJAU,
     )
 
-    n_days = int(history_days)
-    records: list[dict[str, Any]] = []
-    for pid, grp in daily.groupby("product_id"):
-        qtys = grp["qty"].astype(float).to_numpy()
-        days_with_sales = int((qtys > 0).sum())
-        total_qty = float(qtys.sum())
-        total_rev = float(grp["revenue"].astype(float).sum())
 
-        # Mean and sample std across all n_days (including 0-sales days)
-        mean_d = total_qty / n_days
-        if n_days > 1:
-            n_zeros = max(0, n_days - len(qtys))
-            sum_sq_diff = float(np.sum((qtys - mean_d) ** 2)) + n_zeros * (mean_d ** 2)
-            std_d = math.sqrt(sum_sq_diff / (n_days - 1))
-        else:
-            std_d = 0.0
+def demand_stats(daily: pd.DataFrame, end_date: date | pd.Timestamp, window: int = WINDOW_DAYS) -> pd.DataFrame:
+    """daily[tanggal, product_id, qty] -> d_bar, sigma_d, days_with_sales, adi per product.
 
-        records.append(
-            {
-                "product_id": int(pid),
-                "days_with_sales": days_with_sales,
-                "total_qty_window": total_qty,
-                "total_rev_window": total_rev,
-                "avg_daily_demand": mean_d,
-                "std_daily_demand": std_d,
-            }
-        )
+    Window = [end_date - window + 1, end_date]; missing days count as 0.
+    Negative daily net demand (returns > sales) is floored at 0.
+    """
+    cols = ["product_id", "d_bar", "sigma_d", "days_with_sales", "adi"]
+    end = pd.Timestamp(end_date)
+    start = end - pd.Timedelta(days=window - 1)
+    df = daily.assign(tanggal=pd.to_datetime(daily["tanggal"]))
+    df = df[(df["tanggal"] >= start) & (df["tanggal"] <= end)]
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+    per_day = df.groupby(["product_id", "tanggal"])["qty"].sum().clip(lower=0.0)
+    g = per_day.groupby(level="product_id")
+    n = window
+    d_bar = g.sum() / n
+    var = ((per_day**2).groupby(level="product_id").sum() - n * d_bar**2) / (n - 1)
+    days = (per_day > 0).groupby(level="product_id").sum().astype(int)
+    out = pd.DataFrame(
+        {
+            "d_bar": d_bar,
+            "sigma_d": np.sqrt(var.clip(lower=0.0)),
+            "days_with_sales": days,
+            "adi": np.where(days > 0, n / days.replace(0, np.nan), np.inf),
+        }
+    ).reset_index()
+    out["product_id"] = out["product_id"].astype("int64")
+    return out[cols]
 
-    return pd.DataFrame(records, columns=cols)
 
-
-def compute_inventory_metrics(
-    products_df: pd.DataFrame,
-    latest_stock_df: pd.DataFrame,
-    sales_lines_df: pd.DataFrame,
-    overrides_df: pd.DataFrame,
-    settings: dict[str, Any],
+def compute_policy(
+    products: pd.DataFrame,
+    stats: pd.DataFrame,
+    stock: pd.Series | pd.DataFrame,
+    z: float,
+    lead_time_override: float | None = None,
 ) -> pd.DataFrame:
-    """Compute Safety Stock, ROP, effective ROP, suggested order qty, and status per SKU."""
-    default_l = float(settings.get("lead_time_days", 3))
-    default_z = float(settings.get("z_value", 1.65))
-    history_days = int(float(settings.get("history_days", 30)))
-    cover_days = float(settings.get("cover_days", 7))
+    """products[product_id, sku, nama, kategori, lead_time_days] + stats + stock -> status table.
 
-    if products_df.empty:
-        return pd.DataFrame(
-            columns=[
-                "product_id",
-                "sku",
-                "nama",
-                "kategori",
-                "harga_jual",
-                "hpp",
-                "snapshot_ts",
-                "qty_fisik",
-                "qty_dipesan",
-                "qty_tersedia",
-                "qty_incoming",
-                "lead_time_days",
-                "z_value",
-                "min_stock_manual",
-                "catatan",
-                "has_override",
-                "days_with_sales",
-                "total_qty_window",
-                "avg_daily_demand",
-                "std_daily_demand",
-                "safety_stock",
-                "rop",
-                "rop_efektif",
-                "saran_pesan",
-                "status",
-            ]
-        )
+    lead_time_override replaces every SKU's L (session simulation only).
+    """
+    inv = products.merge(stats, on="product_id", how="left")
+    inv["d_bar"] = inv["d_bar"].astype(float).fillna(0.0)
+    inv["sigma_d"] = inv["sigma_d"].astype(float).fillna(0.0)
+    inv["days_with_sales"] = inv["days_with_sales"].fillna(0).astype(int)
+    inv["adi"] = inv["adi"].astype(float).fillna(np.inf)
+    if lead_time_override is not None:
+        inv["lead_time_days"] = float(lead_time_override)
+    inv["lead_time_days"] = inv["lead_time_days"].astype(float)
+    if isinstance(stock, pd.DataFrame):
+        stock = stock.set_index("product_id")["stok"]
+    inv["stok"] = inv["product_id"].map(stock).fillna(0.0)
+    inv["z"] = float(z)
 
-    merged = products_df.copy()
+    grey = (inv["days_with_sales"] == 0).to_numpy()
+    intermittent = is_intermittent(inv["days_with_sales"], inv["adi"])
+    ss = safety_stock(inv["z"], inv["sigma_d"], inv["lead_time_days"])
+    rop = reorder_point(inv["d_bar"], inv["lead_time_days"], ss)
+    inv["safety_stock"] = ss.where(~grey)
+    inv["rop"] = rop.where(~grey)
+    inv["status"] = stock_status(inv["stok"], inv["safety_stock"], inv["rop"], grey)
+    inv["keterangan"] = np.where(grey, "tidak ada penjualan 90 hari",
+                                 np.where(intermittent, "pantau manual (intermiten)", ""))
+    return inv
 
-    if not latest_stock_df.empty:
-        merged = merged.merge(latest_stock_df, on="product_id", how="left")
-    else:
-        merged["snapshot_ts"] = None
-        merged["qty_fisik"] = 0.0
-        merged["qty_dipesan"] = 0.0
-        merged["qty_tersedia"] = 0.0
-        merged["qty_incoming"] = 0.0
 
-    for col in ("qty_fisik", "qty_dipesan", "qty_tersedia", "qty_incoming"):
-        merged[col] = pd.to_numeric(merged[col], errors="coerce").fillna(0.0)
-
-    # Merge per-SKU overrides
-    if not overrides_df.empty:
-        ov = overrides_df[
-            ["product_id", "lead_time_days", "z_value", "min_stock_manual", "catatan"]
-        ].copy()
-        ov["has_override"] = True
-        merged = merged.merge(ov, on="product_id", how="left")
-    else:
-        merged["lead_time_days"] = np.nan
-        merged["z_value"] = np.nan
-        merged["min_stock_manual"] = np.nan
-        merged["catatan"] = None
-        merged["has_override"] = False
-
-    merged["has_override"] = merged["has_override"].fillna(False).astype(bool)
-    merged["lead_time_days"] = pd.to_numeric(merged["lead_time_days"], errors="coerce").fillna(default_l)
-    merged["z_value"] = pd.to_numeric(merged["z_value"], errors="coerce").fillna(default_z)
-    merged["min_stock_manual"] = pd.to_numeric(merged["min_stock_manual"], errors="coerce")
-
-    # Merge daily demand stats
-    demand_df = compute_daily_sku_demand(sales_lines_df, history_days=history_days)
-    if not demand_df.empty:
-        merged = merged.merge(demand_df, on="product_id", how="left")
-    else:
-        merged["days_with_sales"] = 0
-        merged["total_qty_window"] = 0.0
-        merged["total_rev_window"] = 0.0
-        merged["avg_daily_demand"] = 0.0
-        merged["std_daily_demand"] = 0.0
-
-    merged["days_with_sales"] = pd.to_numeric(merged["days_with_sales"], errors="coerce").fillna(0).astype(int)
-    for col in ("total_qty_window", "avg_daily_demand", "std_daily_demand"):
-        merged[col] = pd.to_numeric(merged[col], errors="coerce").fillna(0.0)
-
-    # Row-wise SS, ROP, effective ROP, suggested order qty, and status
-    ss_list: list[float | None] = []
-    rop_list: list[float | None] = []
-    rop_eff_list: list[float | None] = []
-    saran_list: list[float] = []
-    status_list: list[str] = []
-
-    for row in merged.itertuples(index=False):
-        q_fisik = float(row.qty_fisik)
-        q_tersedia = float(row.qty_tersedia)
-        q_incoming = float(row.qty_incoming)
-        L = float(row.lead_time_days)
-        z = float(row.z_value)
-        d = float(row.avg_daily_demand)
-        sigma_d = float(row.std_daily_demand)
-        days_sales = int(row.days_with_sales)
-        min_manual = None if pd.isna(row.min_stock_manual) else float(row.min_stock_manual)
-
-        if days_sales >= MIN_DAYS_WITH_SALES_FOR_ROP:
-            ss = z * sigma_d * math.sqrt(max(L, 0.0))
-            rop = d * L + ss
-            rop_eff = max(rop, min_manual) if min_manual is not None else rop
-            saran = max(0.0, rop_eff + d * cover_days - q_tersedia - q_incoming)
-        else:
-            ss = None
-            rop = None
-            rop_eff = min_manual if min_manual is not None else None
-            if rop_eff is not None:
-                saran = max(0.0, rop_eff - q_tersedia - q_incoming)
-            else:
-                saran = 0.0
-
-        # Status priority
-        if q_tersedia < 0 or q_fisik < 0:
-            status = "Stok negatif"
-        elif q_tersedia == 0:
-            status = "Habis"
-        elif rop_eff is None:
-            status = "Data kurang"
-        elif q_tersedia <= rop_eff:
-            status = "Di bawah ROP"
-        elif q_tersedia <= 1.2 * rop_eff:
-            status = "Mendekati ROP"
-        else:
-            status = "Aman"
-
-        ss_list.append(None if ss is None else round(ss, 2))
-        rop_list.append(None if rop is None else round(rop, 2))
-        rop_eff_list.append(None if rop_eff is None else round(rop_eff, 2))
-        saran_list.append(math.ceil(saran) if saran > 0 else 0)
-        status_list.append(status)
-
-    merged["safety_stock"] = ss_list
-    merged["rop"] = rop_list
-    merged["rop_efektif"] = rop_eff_list
-    merged["saran_pesan"] = saran_list
-    merged["status"] = status_list
-
-    return merged
+def sort_by_status(inv: pd.DataFrame) -> pd.DataFrame:
+    """Status (MERAH -> KUNING -> ABU-ABU -> HIJAU), then the most frequently
+    sold SKUs first (selling days in 90, then d̄), so fast movers at risk lead."""
+    rank = {s: i for i, s in enumerate(STATUS_ORDER)}
+    keys = [k for k in ("days_with_sales", "d_bar") if k in inv.columns]
+    return (
+        inv.assign(_r=inv["status"].map(rank))
+        .sort_values(["_r", *keys, "stok", "sku"], ascending=[True, *[False] * len(keys), True, True],
+                     na_position="last")
+        .drop(columns="_r")
+        .reset_index(drop=True)
+    )

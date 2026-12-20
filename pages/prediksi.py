@@ -1,216 +1,85 @@
-"""Page 4: Prediksi Permintaan (Total & 10 SKU Teratas) + Backtest MAE & WAPE."""
+"""Page 4: Prediksi penjualan 7 hari ke depan (forecast + forecast_eval)."""
 
 from __future__ import annotations
 
-import plotly.graph_objects as go
+import pandas as pd
 import streamlit as st
 
-from analytics.forecast import (
-    METHOD_LABELS,
-    compare_methods,
-    get_daily_series,
-    get_top_skus,
-    run_forecast,
-)
-from src.dashboard_utils import (
-    COLOR_CHART_LINE,
-    COLOR_PRIMARY,
-    COLOR_WARNING,
-    apply_stitch_plotly_layout,
-    format_float,
-    format_rp,
-    get_cached_base_tables,
-)
+from analytics.forecast import HORIZON, METHOD_LABELS
+from src.dw import format_float, format_int, format_pct, q, require_dw
 
-st.title("Prediksi permintaan & backtest", icon=":material/insights:")
-st.caption("Perbandingan aktual vs prediksi dengan evaluasi hold-out 7 hari terakhir (MAE & WAPE).")
+require_dw()
 
-base = get_cached_base_tables()
-sales_lines = base["sales_lines"]
-sales_daily_csv = base["sales_daily_csv"]
-products_df = base["products"]
-saved_settings = base["settings"]
+st.title("Perkiraan minggu depan", icon=":material/insights:")
+st.markdown(f"Perkiraan **berapa pcs akan terjual {HORIZON} hari ke depan**, berdasarkan pola penjualan sebelumnya. "
+            "Gunakan untuk memperkirakan kebutuhan stok minggu depan.")
 
-if sales_lines.empty and sales_daily_csv.empty:
-    st.error(
-        "Belum ada data penjualan (`sales_lines` dan `sales_daily_csv` kosong). "
-        "Tarik data dari Odoo atau impor CSV cadangan terlebih dahulu.",
-        icon=":material/error:",
-    )
+ev = q("SELECT e.*, p.sku, p.nama FROM forecast_eval e LEFT JOIN dim_product p USING (product_id)")
+if ev.empty:
+    st.error("Belum ada perkiraan karena data penjualan masih terlalu sedikit. Coba lagi setelah ada penjualan beberapa minggu.", icon=":material/error:")
     st.stop()
 
-top_skus_df = get_top_skus(sales_lines, products_df, top_n=10)
+keys = ev.drop_duplicates("series_key").sort_values("series_key", key=lambda k: k != "TOTAL", kind="stable")
+labels = {r.series_key: "Semua produk (total toko)" if r.series_key == "TOTAL" else f"{r.nama} ({r.sku})"
+          for r in keys.itertuples()}
+best = ev[ev["is_best"]].set_index("series_key")["method"].to_dict()
 
-# Controls
-c1, c2, c3, c4 = st.columns(4)
-with c1:
-    level_choice = st.selectbox(
-        "Level analisis",
-        options=["Total semua SKU", "Per SKU (10 teratas)"],
-    )
-with c2:
-    metric_choice = st.selectbox(
-        "Metrik",
-        options=["revenue", "qty"],
-        format_func=lambda m: "Omzet (Rp)" if m == "revenue" else "Unit terjual",
-    )
-with c3:
-    default_method = str(saved_settings.get("forecast_method", "exp_smoothing"))
-    method_keys = list(METHOD_LABELS.keys())
-    if default_method not in method_keys:
-        default_method = "exp_smoothing"
-    selected_method = st.selectbox(
-        "Metode prediksi",
-        options=method_keys,
-        index=method_keys.index(default_method),
-        format_func=lambda k: METHOD_LABELS[k],
-    )
-with c4:
-    default_horizon = int(float(saved_settings.get("forecast_days", 14)))
-    horizon = st.slider("Horizon prediksi (hari)", min_value=7, max_value=60, value=default_horizon, step=1)
+key = st.selectbox(f"Pilih produk ({len(labels) - 1} produk terlaris 3 bulan terakhir)", list(labels),
+                   format_func=labels.get)
+method = best.get(key, ev.loc[ev["series_key"] == key, "method"].iloc[0])
 
-selected_pid: int | None = None
-selected_title = "Total penjualan"
-
-if level_choice == "Per SKU (10 teratas)":
-    if top_skus_df.empty:
-        st.warning(
-            "Belum ada transaksi penjualan per SKU yang cocok dengan tabel `products` "
-            "(penjualan Odoo saat ini masih berbentuk rekap harian agregat). "
-            "Beralih ke level **Total semua SKU** untuk melihat prediksi keseluruhan.",
-            icon=":material/warning:",
-        )
-        st.stop()
-    sku_opts = (top_skus_df["sku"] + " — " + top_skus_df["nama"]).tolist()
-    chosen_sku_label = st.selectbox("Pilih SKU (10 teratas berdasarkan omzet)", options=sku_opts)
-    chosen_sku = chosen_sku_label.split(" — ", 1)[0]
-    row = top_skus_df[top_skus_df["sku"] == chosen_sku].iloc[0]
-    selected_pid = int(row["product_id"])
-    selected_title = f"SKU: {chosen_sku}"
-
-daily_df, source_label = get_daily_series(
-    sales_lines,
-    sales_daily_csv,
-    level="sku" if selected_pid is not None else "total",
-    product_id=selected_pid,
-    metric=metric_choice,
-)
-
-if daily_df.empty:
-    st.warning("Data deret waktu kosong untuk pilihan ini.", icon=":material/warning:")
-    st.stop()
-
-result = run_forecast(
-    daily_df,
-    method=selected_method,
-    horizon=horizon,
-    holdout_days=7,
-    source_label=source_label,
-)
-
-# Data limitation notice
-if result.history_days_count < 60:
-    st.warning(
-        result.note + " Gunakan hasil prediksi sebagai panduan jangka pendek.",
-        title="Keterbatasan data",
-        icon=":material/warning:",
-    )
+row = ev[(ev["series_key"] == key) & (ev["method"] == method)].iloc[0]
+fc = q("SELECT * FROM forecast WHERE series_key = ? AND method = ?", key, method)
+fc["target_date"] = pd.to_datetime(fc["target_date"])
+future, backtest = fc[fc["kind"] == "future"], fc[fc["kind"] == "backtest"]
+if key == "TOTAL":
+    hist = q("SELECT tanggal, SUM(qty) AS qty FROM fact_sales GROUP BY 1 ORDER BY 1")
 else:
-    st.info(result.note, icon=":material/info:")
+    hist = q("SELECT tanggal, SUM(qty) AS qty FROM fact_sales WHERE product_id = ? GROUP BY 1 ORDER BY 1",
+             int(row["product_id"]))
+hist["tanggal"] = pd.to_datetime(hist["tanggal"])
 
-st.caption(
-    f"`Sumber data: {result.source_label} | "
-    f"Panjang riwayat: {result.history_days_count} hari | "
-    f"Hold-out backtest: {result.holdout_days} hari terakhir`"
-)
+wape = row["wape"]
+if pd.isna(wape):
+    akurasi, nilai = "Belum bisa dinilai", "-"
+else:
+    acc = max(0.0, 1 - float(wape))
+    akurasi = "Cukup baik" if acc >= 0.6 else ("Sedang" if acc >= 0.4 else "Rendah, pakai sebagai gambaran kasar")
+    nilai = format_pct(acc, 0)
 
-# 4 Bordered KPI Cards
-is_rev = metric_choice == "revenue"
-fmt_val = format_rp if is_rev else (lambda x: f"{format_float(x)} unit")
+k = st.columns(3)
+with k[0], st.container(border=True):
+    st.metric(f"Perkiraan terjual {HORIZON} hari", f"{format_int(future['yhat'].sum())} pcs")
+with k[1], st.container(border=True):
+    st.metric("Rata-rata per hari", f"{format_float(future['yhat'].mean(), 1)} pcs")
+with k[2], st.container(border=True):
+    st.metric("Ketepatan prediksi", nilai, help="Diuji dengan menebak minggu-minggu lalu lalu dibandingkan "
+              "dengan penjualan asli. 100% = tepat sempurna.")
+    st.caption(akurasi)
 
-k1, k2, k3, k4 = st.columns(4)
-with k1:
-    with st.container(border=True):
-        st.metric("MAE (hold-out 7 hari)", fmt_val(result.mae) if result.mae is not None else "-")
-with k2:
-    with st.container(border=True):
-        st.metric(
-            "WAPE (hold-out 7 hari)",
-            f"{format_float(result.wape)}%" if result.wape is not None else "-",
-        )
-with k3:
-    with st.container(border=True):
-        st.metric(
-            f"Total prediksi ({horizon} hari)",
-            fmt_val(float(result.future_df["prediksi"].sum())) if not result.future_df.empty else "-",
-        )
-with k4:
-    with st.container(border=True):
-        st.metric(
-            "Rata-rata harian",
-            fmt_val(float(result.future_df["prediksi"].mean())) if not result.future_df.empty else "-",
-        )
-
-# Chart Card
 with st.container(border=True):
-    st.subheader("Grafik aktual vs prediksi")
-    st.caption(f"{selected_title} — {METHOD_LABELS[selected_method]}")
+    st.subheader("Penjualan asli vs perkiraan")
+    recent = hist[hist["tanggal"] > hist["tanggal"].max() - pd.Timedelta(days=90)]
+    chart = pd.concat([
+        recent.set_index("tanggal")["qty"].rename("Penjualan asli"),
+        backtest.set_index("target_date")["yhat"].rename("Uji tebakan minggu lalu"),
+        future.set_index("target_date")["yhat"].rename(f"Perkiraan {HORIZON} hari ke depan"),
+    ], axis=1)
+    st.line_chart(chart, x_label="Tanggal", y_label="Pcs")
+    st.caption("Garis \"uji tebakan\" menunjukkan seberapa dekat perkiraan sistem dengan penjualan asli minggu lalu.")
 
-    fig = go.Figure()
-    fig.add_trace(
-        go.Scatter(
-            x=result.history_df["tanggal"],
-            y=result.history_df["aktual"],
-            mode="lines+markers",
-            name="Aktual",
-            line=dict(color=COLOR_CHART_LINE, width=2.2),
-            marker=dict(color=COLOR_CHART_LINE, size=5),
-        )
-    )
-    if not result.backtest_df.empty:
-        fig.add_trace(
-            go.Scatter(
-                x=result.backtest_df["tanggal"],
-                y=result.backtest_df["prediksi"],
-                mode="lines+markers",
-                name="Backtest (hold-out 7 hari)",
-                line=dict(color=COLOR_WARNING, width=2, dash="dot"),
-                marker=dict(color=COLOR_WARNING, size=5),
-            )
-        )
-    if not result.future_df.empty:
-        # Connect last actual point smoothly to future forecast
-        last_dt = result.history_df["tanggal"].iloc[-1]
-        last_val = result.history_df["aktual"].iloc[-1]
-        fut_x = [last_dt] + result.future_df["tanggal"].tolist()
-        fut_y = [last_val] + result.future_df["prediksi"].tolist()
-        fig.add_trace(
-            go.Scatter(
-                x=fut_x,
-                y=fut_y,
-                mode="lines+markers",
-                name=f"Prediksi ({horizon} hari)",
-                line=dict(color=COLOR_PRIMARY, width=2.2, dash="dash"),
-                marker=dict(color=COLOR_PRIMARY, size=5),
-            )
-        )
+with st.expander("Angka perkiraan per hari", icon=":material/table_chart:"):
+    st.dataframe(future.assign(Tanggal=future["target_date"].dt.date, **{"Perkiraan (pcs)": future["yhat"].round(1)})
+                 [["Tanggal", "Perkiraan (pcs)"]], hide_index=True, width="stretch")
 
-    y_label = "Omzet (Rp)" if is_rev else "Unit terjual"
-    apply_stitch_plotly_layout(fig, xaxis_title="Tanggal", yaxis_title=y_label)
-    st.plotly_chart(fig, width="stretch")
-
-# Method Comparison Card
-with st.container(border=True):
-    st.subheader("Perbandingan ketiga metode (backtest hold-out 7 hari)")
-    comp_df = compare_methods(daily_df, horizon=horizon, holdout_days=7)
-    st.dataframe(
-        comp_df[["Metode", "MAE", "WAPE (%)", "Total Prediksi"]],
-        hide_index=True,
-        width="stretch",
-    )
-
-with st.expander("Lihat detail angka prediksi masa depan", icon=":material/table_chart:"):
-    fut_view = result.future_df.copy()
-    fut_view["tanggal"] = fut_view["tanggal"].dt.strftime("%Y-%m-%d")
-    fut_view["prediksi"] = fut_view["prediksi"].round(2)
-    st.dataframe(fut_view, hide_index=True, width="stretch")
+with st.expander("Detail metode (untuk analis)", icon=":material/science:"):
+    st.markdown(f"Metode terpilih otomatis: **{METHOD_LABELS[method]}** (MASE terendah). "
+                "Evaluasi rolling-origin, 8 origin tiap 7 hari. TOTAL: naive, seasonal naive (m=7), ETS; "
+                "SKU: naive, seasonal naive, Croston, SBA. MASE < 1 = lebih baik dari naive.")
+    if key == "TOTAL" and pd.notna(row["mase"]):
+        st.write(f"Target MASE < 1 untuk TOTAL: **{'tercapai' if row['mase'] < 1 else 'belum tercapai'}** "
+                 f"({format_float(row['mase'], 3)}).")
+    comp = ev[ev["series_key"] == key].copy()
+    comp["Metode"] = comp["method"].map(METHOD_LABELS) + comp["is_best"].map({True: " ★", False: ""})
+    st.dataframe(comp.assign(MASE=comp["mase"].round(3), **{"WAPE (%)": (comp["wape"] * 100).round(1)})
+                 [["Metode", "MASE", "WAPE (%)", "n_origins"]], hide_index=True, width="stretch")
