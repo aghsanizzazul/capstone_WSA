@@ -65,6 +65,10 @@ def normalize_sales(records: list[dict[str, Any]]) -> pd.DataFrame:
     if not records:
         return pd.DataFrame(columns=cols)
     df = pd.DataFrame(records)
+    # Pengaman order ganda: satu baris = satu barang di satu pesanan di satu kanal.
+    # Kalau file yang sama terimpor dua kali, baris kembarnya dibuang (yang terbaru dipakai).
+    if "no_item" in df:
+        df = df.drop_duplicates(["kanal", "no_pesanan", "no_item"], keep="last")
     out = pd.DataFrame(
         {
             "tanggal": utc_to_wib_date(df["tanggal"]),

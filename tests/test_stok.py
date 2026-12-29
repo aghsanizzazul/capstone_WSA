@@ -71,3 +71,12 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print(f"OK  {name}")
+
+
+def test_file_sama_dua_kali_tidak_jadi_order_ganda():
+    from etl.transform import build_fact_order_daily, normalize_sales
+    row = {"tanggal": "2026-12-01 03:00:00", "kanal": "lazada", "no_pesanan": "A1", "no_item": "1",
+           "product_id": [7, "X"], "qty": 2, "subtotal": 100.0, "status": "selesai"}
+    lines = normalize_sales([row, dict(row)])  # file yang sama terimpor dua kali
+    assert len(lines) == 1 and lines["qty"].sum() == 2
+    assert build_fact_order_daily(lines)["n_pesanan"].sum() == 1
